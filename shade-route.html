@@ -1,0 +1,749 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>日陰ルート探索（Overture × DuckDB-wasm × mapray）</title>
+<script src="https://resource.mapray.com/mapray-js/v0.9.6/mapray.min.js"></script>
+<script src="https://resource.mapray.com/ui/v0.9.6/maprayui.min.js"></script>
+<link rel="stylesheet" href="https://resource.mapray.com/styles/v1/mapray.css">
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; font-family: system-ui, -apple-system, "Hiragino Sans", sans-serif; }
+  #mapray-container { position: absolute; inset: 0; }
+  #panel {
+    position: absolute; top: 12px; left: 12px; width: 340px; max-height: calc(100% - 24px); overflow: auto;
+    background: rgba(255,255,255,0.95); border-radius: 8px; box-shadow: 0 2px 12px rgba(0,0,0,0.25);
+    padding: 12px 14px; font-size: 13px; color: #222; box-sizing: border-box; z-index: 10;
+  }
+  #panel h1 { font-size: 15px; margin: 0 0 4px; }
+  .sub { color: #666; font-size: 12px; margin-bottom: 8px; line-height: 1.5; }
+  .field { margin: 10px 0 4px; }
+  .field > .lbl { font-weight: 600; display: flex; justify-content: space-between; }
+  input[type=range] { width: 100%; }
+  button { font-size: 13px; }
+  #load { width: 100%; padding: 7px; margin-top: 8px; background: #1f6feb; color: #fff; border: 0; border-radius: 6px; cursor: pointer; font-weight: 600; }
+  #load:disabled { background: #8aa9d6; cursor: default; }
+  #status { margin-top: 8px; white-space: pre-wrap; font-family: ui-monospace, Menlo, monospace; font-size: 11.5px; background: #f4f4f4; padding: 6px 8px; border-radius: 4px; }
+  table.res { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 12.5px; }
+  table.res th, table.res td { padding: 4px 4px; border-bottom: 1px solid #e3e3e3; text-align: right; }
+  table.res th:first-child, table.res td:first-child { text-align: left; }
+  .sw { display: inline-block; width: 18px; height: 4px; border-radius: 2px; vertical-align: middle; margin-right: 5px; }
+  .note { font-size: 11.5px; color: #666; line-height: 1.5; margin-top: 8px; }
+  .hint { font-size: 12px; color: #444; background: #fff8dc; border-radius: 4px; padding: 5px 7px; margin-top: 8px; }
+  #attr { position: absolute; right: 6px; bottom: 4px; font-size: 11px; background: rgba(255,255,255,0.8); padding: 2px 6px; border-radius: 3px; z-index: 10; }
+  #attr a { color: #333; }
+</style>
+</head>
+<body>
+<div id="mapray-container"></div>
+
+<div id="panel">
+  <h1>日陰優先ルート探索</h1>
+  <div class="sub">建物の高さと太陽の位置から影を計算し、日なたを避ける歩行ルートを探します。データ取得から経路探索まですべてブラウザ内で行います。</div>
+
+  <div class="field">
+    <div class="lbl"><span>日付</span></div>
+    <input type="date" id="date" value="2026-08-01">
+  </div>
+  <div class="field">
+    <div class="lbl"><span>時刻</span><span id="time-label"></span></div>
+    <input type="range" id="time" min="300" max="1140" step="10" value="900">
+  </div>
+  <div class="field">
+    <div class="lbl"><span>日陰をどれだけ優先するか</span><span id="alpha-label"></span></div>
+    <input type="range" id="alpha" min="0" max="5" step="0.25" value="2">
+    <div style="font-size:11.5px;color:#666">日なた 1m を何 m 分の負担とみなすか（0 = 最短経路と同じ）</div>
+  </div>
+  <div class="field">
+    <label><input type="checkbox" id="covered"> 地下通路・屋内通路も使う（日陰として扱う）</label>
+  </div>
+
+  <div class="hint">地図をクリックすると <b>出発地 → 目的地</b> の順に設定されます（3 回目のクリックで出発地からやり直し）。</div>
+
+  <table class="res" id="result"></table>
+  <div class="note">※ 結果は目安です。建物の高さの多くは推定値（階数 × 3.5m、不明なら一律 8m）で、街路樹・アーケード・地形の起伏は考慮していません。暑さ対策などで使う場合は、実際の状況を確認してください。</div>
+  <div id="status"></div>
+  <button id="load" disabled>初期化中…</button>
+</div>
+
+<div id="attr">
+  建物・道路: <a href="https://www.openstreetmap.org/copyright" target="_blank">© OpenStreetMap contributors</a>,
+  <a href="https://overturemaps.org" target="_blank">Overture Maps Foundation</a>（<span id="release">版を確認中</span> 版、ODbL。
+  <a href="https://docs.overturemaps.org/attribution/" target="_blank">ほかの提供元</a>）・
+  地図: <a href="https://maps.gsi.go.jp/development/ichiran.html" target="_blank">国土地理院</a> ・ mapray
+</div>
+
+<script type="module">
+import * as duckdb from "https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.33.1-dev57.0/+esm";
+
+// ======================================================================
+// 設定
+// ======================================================================
+const COLLECTIONS = ["building", "segment"];   // 使う Overture のデータ種別
+const RADIUS_M = 1000;              // 読み込む範囲（中心から ±）
+const SAMPLE_STEP = 2;              // 道路上で日陰判定する間隔（m）
+const MAX_SHADOW = 400;             // 影の長さの上限（m）。朝夕の極端に長い影を抑える
+const WALK_SPEED = 80;              // 歩行速度（m/分）
+const INITIAL = {
+  center: { lon: 139.7630, lat: 35.6790 },
+  start:  { lon: 139.7656, lat: 35.6810 },   // 東京駅 丸の内側
+  goal:   { lon: 139.7573, lat: 35.6735 },   // 日比谷公園の北東
+};
+
+// ======================================================================
+// UI
+// ======================================================================
+const $ = (id) => document.getElementById(id);
+const log = (msg) => { $("status").textContent = msg; };
+const fmtTime = (min) => `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
+function updateLabels() {
+  $("time-label").textContent = fmtTime(Number($("time").value));
+  const a = Number($("alpha").value);
+  $("alpha-label").textContent = a === 0 ? "最短経路" : `日なた 1m = ${(1 + a).toFixed(2)}m`;
+}
+updateLabels();
+
+// ======================================================================
+// 太陽の位置（SunCalc と同じ天文計算の式）
+//   altitude: 高度（rad）、azimuth: 南から西回りの方位（rad）
+// ======================================================================
+function sunPosition(date, lat, lon) {
+  const rad = Math.PI / 180, dayMs = 86400000, J1970 = 2440588, J2000 = 2451545;
+  const d = date.valueOf() / dayMs - 0.5 + J1970 - J2000;
+  const e = rad * 23.4397;
+  const M = rad * (357.5291 + 0.98560028 * d);
+  const C = rad * (1.9148 * Math.sin(M) + 0.02 * Math.sin(2 * M) + 0.0003 * Math.sin(3 * M));
+  const L = M + C + rad * 102.9372 + Math.PI;
+  const dec = Math.asin(Math.sin(0) * Math.cos(e) + Math.cos(0) * Math.sin(e) * Math.sin(L));
+  const ra = Math.atan2(Math.sin(L) * Math.cos(e), Math.cos(L));
+  const lw = rad * -lon, phi = rad * lat;
+  const H = rad * (280.16 + 360.9856235 * d) - lw - ra;
+  const altitude = Math.asin(Math.sin(phi) * Math.sin(dec) + Math.cos(phi) * Math.cos(dec) * Math.cos(H));
+  const azimuth = Math.atan2(Math.sin(H), Math.cos(H) * Math.sin(phi) - Math.tan(dec) * Math.cos(phi));
+  return { altitude, azimuth };
+}
+function currentDate() {
+  const t = Number($("time").value);
+  return new Date(`${$("date").value}T${fmtTime(t)}:00+09:00`);   // 日本時間で固定
+}
+
+// ======================================================================
+// 局所平面座標（中心からの東西・南北 m）
+// ======================================================================
+let origin = INITIAL.center;
+let KX = 111320 * Math.cos(origin.lat * Math.PI / 180), KY = 110574;
+function setOrigin(o) { origin = o; KX = 111320 * Math.cos(o.lat * Math.PI / 180); }
+const toXY = (lon, lat) => [(lon - origin.lon) * KX, (lat - origin.lat) * KY];
+const toLL = (x, y) => [origin.lon + x / KX, origin.lat + y / KY];
+
+// ======================================================================
+// データ（DuckDB-wasm で Overture から取得）
+// ======================================================================
+let db, conn, stacFiles;
+
+// ---- Overture のデータ版 ----------------------------------------------------
+// S3 上の各版は約 60 日で削除されるため、版を固定せず STAC カタログから最新版を選ぶ。
+// 最新版が読めない・スキーマ変更でクエリが失敗するといった場合は、ひとつ前の版で再試行する。
+const STAC_ROOT = "https://stac.overturemaps.org/catalog.json";
+let releases = [];       // 版名（新しい順）
+let releaseIdx = -1;
+let release = null;      // 使用中の版名
+
+async function listReleases() {
+  const cat = await (await fetch(STAC_ROOT)).json();
+  const names = cat.links
+    .filter(l => l.rel === "child")
+    .map(l => (l.href.match(/\/([^/]+)\/catalog\.json$/) || [])[1])
+    .filter(Boolean)
+    .sort().reverse();
+  if (cat.latest && names.includes(cat.latest)) names.splice(0, 0, ...names.splice(names.indexOf(cat.latest), 1));
+  if (!names.length) throw new Error("Overture の STAC カタログに版が見つかりません");
+  return names;
+}
+
+/** releases[from] 以降で、ファイル索引（collections.parquet）を読み込めた最初の版を使う */
+async function openRelease(from) {
+  for (let i = from; i < releases.length; i++) {
+    const name = releases[i];
+    try {
+      const resp = await fetch(`https://stac.overturemaps.org/${name}/collections.parquet`);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const file = `stac-${name}.parquet`;
+      await db.registerFileBuffer(file, new Uint8Array(await resp.arrayBuffer()));
+      const res = await conn.query(`
+        SELECT collection, assets.aws.href AS href, bbox.xmin AS xmin, bbox.ymin AS ymin, bbox.xmax AS xmax, bbox.ymax AS ymax
+        FROM read_parquet('${file}') WHERE collection IN (${COLLECTIONS.map(c => `'${c}'`).join(", ")})`);
+      stacFiles = res.toArray().map(r => r.toJSON());
+      releaseIdx = i; release = name;
+      document.getElementById("release").textContent = name;
+      return;
+    } catch (e) {
+      console.warn(`Overture ${name} のファイル索引を読めませんでした`, e);
+    }
+  }
+  throw new Error("Overture のファイル索引を読み込めませんでした");
+}
+
+/** fn を実行し、失敗したらひとつ前の版に切り替えて 1 回だけ再試行する */
+async function withReleaseFallback(fn) {
+  try {
+    return await fn();
+  } catch (e) {
+    if (releaseIdx + 1 >= releases.length) throw e;
+    console.warn(`Overture ${release} での取得に失敗したため、ひとつ前の版で再試行します`, e);
+    await openRelease(releaseIdx + 1);
+    return await fn();
+  }
+}
+
+async function initDuckDB() {
+  log("DuckDB-wasm を起動中…");
+  const bundle = await duckdb.selectBundle(duckdb.getJsDelivrBundles());
+  const workerUrl = URL.createObjectURL(new Blob([`importScripts("${bundle.mainWorker}");`], { type: "text/javascript" }));
+  db = new duckdb.AsyncDuckDB(new duckdb.ConsoleLogger(duckdb.LogLevel.WARNING), new Worker(workerUrl));
+  await db.instantiate(bundle.mainModule, bundle.pthreadWorker);
+  URL.revokeObjectURL(workerUrl);
+  await db.open({ filesystem: { allowFullHTTPReads: false } });   // 全体ダウンロードへのフォールバックを禁止
+  conn = await db.connect();
+  log("拡張（spatial / httpfs）を読み込み中…");
+  await conn.query("INSTALL spatial; LOAD spatial; INSTALL httpfs; LOAD httpfs;");
+  await conn.query("SET enable_geoparquet_conversion = false;");   // この版の GeoParquet メタデータ解釈の不具合回避
+  log("Overture の最新版とファイル索引を確認中…");
+  releases = await listReleases();
+  await openRelease(0);
+}
+
+function filesFor(collection, bb) {
+  return stacFiles.filter(f => f.collection === collection &&
+    f.xmin < bb.xmax && f.xmax > bb.xmin && f.ymin < bb.ymax && f.ymax > bb.ymin);
+}
+const sqlList = (files) => "[" + files.map(f => `'${f.href}'`).join(", ") + "]";
+const bboxWhere = (bb) =>
+  `bbox.xmin < ${bb.xmax} AND bbox.xmax > ${bb.xmin} AND bbox.ymin < ${bb.ymax} AND bbox.ymax > ${bb.ymin}`;
+
+async function fetchData(center) {
+  const dLat = RADIUS_M / 110574, dLon = RADIUS_M / (111320 * Math.cos(center.lat * Math.PI / 180));
+  const bb = { xmin: center.lon - dLon, xmax: center.lon + dLon, ymin: center.lat - dLat, ymax: center.lat + dLat };
+
+  const bq = conn.query(`
+    SELECT ST_AsGeoJSON(ST_GeomFromWKB(geometry)) AS gj, COALESCE(height, num_floors * 3.5, 8) AS h
+    FROM read_parquet(${sqlList(filesFor("building", bb))})
+    WHERE ${bboxWhere(bb)} AND NOT COALESCE(is_underground, false)`);
+  const sq = conn.query(`
+    SELECT ST_AsGeoJSON(ST_GeomFromWKB(geometry)) AS gj, class,
+           to_json(connectors) AS cj, to_json(road_flags) AS fj, to_json(level_rules) AS lj
+    FROM read_parquet(${sqlList(filesFor("segment", bb))})
+    WHERE ${bboxWhere(bb)} AND subtype = 'road' AND class NOT IN ('motorway')`);
+  const [b, s] = await Promise.all([bq, sq]);
+  return { buildings: b.toArray().map(r => r.toJSON()), segments: s.toArray().map(r => r.toJSON()) };
+}
+
+// ======================================================================
+// 建物（足元の多角形と高さ）と、影判定用のグリッド索引
+// ======================================================================
+let buildings = [];      // { ring: [[x,y],...], h, bbox }
+function prepareBuildings(rows) {
+  buildings = [];
+  for (const r of rows) {
+    const g = JSON.parse(r.gj);
+    const polys = g.type === "Polygon" ? [g.coordinates] : g.type === "MultiPolygon" ? g.coordinates : [];
+    for (const p of polys) {
+      const ring = p[0].slice(0, -1).map(([lon, lat]) => toXY(lon, lat));
+      if (ring.length < 3) continue;
+      buildings.push({ ring, ll: p[0], h: Number(r.h) });
+    }
+  }
+}
+
+const CELL = 40;
+let shadowGrid = new Map();   // "i:j" -> [building index]
+let shadowVec = [0, 0];       // 影が伸びる向きと長さ（m）。太陽の反対側
+let sunUp = true;
+
+function updateShadows(date) {
+  const { altitude, azimuth } = sunPosition(date, origin.lat, origin.lon);
+  sunUp = altitude > 0.01;
+  // 影の方位（北から時計回り）は SunCalc の azimuth（南から西回り）と同じ値になる
+  const unit = sunUp ? Math.min(1 / Math.tan(altitude), MAX_SHADOW) : 0;
+  shadowVec = [Math.sin(azimuth) * unit, Math.cos(azimuth) * unit];   // 高さ 1m あたり
+  shadowGrid = new Map();
+  buildings.forEach((b, i) => {
+    const dx = shadowVec[0] * b.h, dy = shadowVec[1] * b.h;
+    const len = Math.hypot(dx, dy);
+    const s = len > MAX_SHADOW ? MAX_SHADOW / len : 1;
+    b.d = [dx * s, dy * s];
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const [x, y] of b.ring) {
+      x0 = Math.min(x0, x, x + b.d[0]); x1 = Math.max(x1, x, x + b.d[0]);
+      y0 = Math.min(y0, y, y + b.d[1]); y1 = Math.max(y1, y, y + b.d[1]);
+    }
+    b.bbox = [x0, y0, x1, y1];
+    for (let ci = Math.floor(x0 / CELL); ci <= Math.floor(x1 / CELL); ci++)
+      for (let cj = Math.floor(y0 / CELL); cj <= Math.floor(y1 / CELL); cj++) {
+        const k = ci + ":" + cj;
+        (shadowGrid.get(k) ?? shadowGrid.set(k, []).get(k)).push(i);
+      }
+  });
+  return { altitude, azimuth };
+}
+
+function pointInRing(x, y, ring) {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [xi, yi] = ring[i], [xj, yj] = ring[j];
+    if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+function segIntersect(ax, ay, bx, by, cx, cy, dx, dy) {
+  const d1 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+  const d2 = (bx - ax) * (dy - ay) - (by - ay) * (dx - ax);
+  const d3 = (dx - cx) * (ay - cy) - (dy - cy) * (ax - cx);
+  const d4 = (dx - cx) * (by - cy) - (dy - cy) * (bx - cx);
+  return (d1 > 0) !== (d2 > 0) && (d3 > 0) !== (d4 > 0);
+}
+/**
+ * 地点 (x,y) が建物の影に入っているか。
+ * 平らな地面なら「その地点から太陽へ向かう線分（長さ = 影の長さ）が建物の足元と交わる」ことと同値。
+ */
+function isShaded(x, y) {
+  if (!sunUp) return true;
+  const list = shadowGrid.get(Math.floor(x / CELL) + ":" + Math.floor(y / CELL));
+  if (!list) return false;
+  for (const i of list) {
+    const b = buildings[i];
+    if (x < b.bbox[0] || x > b.bbox[2] || y < b.bbox[1] || y > b.bbox[3]) continue;
+    if (pointInRing(x, y, b.ring)) return true;
+    const sx = x - b.d[0], sy = y - b.d[1];   // 太陽の方向へ戻った点
+    const r = b.ring;
+    for (let k = 0, m = r.length - 1; k < r.length; m = k++)
+      if (segIntersect(x, y, sx, sy, r[m][0], r[m][1], r[k][0], r[k][1])) return true;
+  }
+  return false;
+}
+
+// ======================================================================
+// 道路網（Overture の segment を connector で分割してグラフにする）
+// ======================================================================
+let edges = [];          // { u, v, pts:[[x,y]...], len, covered, sunLen, runs }
+let nodeXY = [];         // node index -> [x,y]
+let nodeIndex = new Map();
+
+function prepareNetwork(rows) {
+  edges = []; nodeXY = []; nodeIndex = new Map();
+  const nodeOf = (id, xy) => {
+    let n = nodeIndex.get(id);
+    if (n === undefined) { n = nodeXY.length; nodeIndex.set(id, n); nodeXY.push(xy); }
+    return n;
+  };
+  for (const r of rows) {
+    const g = JSON.parse(r.gj);
+    if (g.type !== "LineString") continue;
+    const pts = g.coordinates.map(([lon, lat]) => toXY(lon, lat));
+    const conns = (JSON.parse(r.cj) ?? []).slice().sort((a, b) => a.at - b.at);
+    if (conns.length < 2) continue;
+    const flags = (JSON.parse(r.fj) ?? []).flatMap(f => f.values ?? []);
+    const levels = (JSON.parse(r.lj) ?? []).map(l => l.value);
+    const covered = flags.some(f => f === "is_indoor" || f === "is_tunnel" || f === "is_covered") || levels.some(v => v < 0);
+
+    // 累積距離
+    const cum = [0];
+    for (let i = 1; i < pts.length; i++) cum.push(cum[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
+    const total = cum[cum.length - 1];
+    const pointAt = (dist) => {
+      let i = 1;
+      while (i < cum.length - 1 && cum[i] < dist) i++;
+      const t = (dist - cum[i - 1]) / Math.max(cum[i] - cum[i - 1], 1e-9);
+      return [pts[i - 1][0] + (pts[i][0] - pts[i - 1][0]) * t, pts[i - 1][1] + (pts[i][1] - pts[i - 1][1]) * t];
+    };
+    for (let c = 0; c < conns.length - 1; c++) {
+      const d0 = conns[c].at * total, d1 = conns[c + 1].at * total;
+      if (d1 - d0 < 0.01) continue;
+      const piece = [pointAt(d0)];
+      for (let i = 1; i < pts.length - 1; i++) if (cum[i] > d0 && cum[i] < d1) piece.push(pts[i]);
+      piece.push(pointAt(d1));
+      edges.push({
+        u: nodeOf(conns[c].connector_id, piece[0]),
+        v: nodeOf(conns[c + 1].connector_id, piece[piece.length - 1]),
+        pts: piece, len: d1 - d0, covered, cls: r.class,
+      });
+    }
+  }
+}
+
+/** 各エッジを SAMPLE_STEP ごとに区切って日陰判定し、日なたの長さと「日陰/日なた」の区間を求める */
+function updateEdgeSun() {
+  for (const e of edges) {
+    if (e.covered) { e.sunLen = 0; e.runs = [{ shaded: true, pts: e.pts }]; continue; }
+    let sunLen = 0;
+    const runs = [];
+    for (let i = 1; i < e.pts.length; i++) {
+      const [ax, ay] = e.pts[i - 1], [bx, by] = e.pts[i];
+      const L = Math.hypot(bx - ax, by - ay);
+      const n = Math.max(1, Math.ceil(L / SAMPLE_STEP));
+      for (let k = 0; k < n; k++) {
+        const t0 = k / n, t1 = (k + 1) / n, tm = (t0 + t1) / 2;
+        const shaded = isShaded(ax + (bx - ax) * tm, ay + (by - ay) * tm);
+        if (!shaded) sunLen += L / n;
+        const p0 = [ax + (bx - ax) * t0, ay + (by - ay) * t0], p1 = [ax + (bx - ax) * t1, ay + (by - ay) * t1];
+        const last = runs[runs.length - 1];
+        if (last && last.shaded === shaded) last.pts.push(p1);
+        else runs.push({ shaded, pts: [p0, p1] });
+      }
+    }
+    e.sunLen = sunLen;
+    e.runs = runs;
+  }
+}
+
+// ======================================================================
+// 経路探索（ダイクストラ法。歩行者なので一方通行は無視）
+// ======================================================================
+function buildAdjacency(useCovered) {
+  const adj = Array.from({ length: nodeXY.length }, () => []);
+  edges.forEach((e, i) => {
+    if (e.covered && !useCovered) return;
+    adj[e.u].push(i); adj[e.v].push(i);
+  });
+  return adj;
+}
+
+function dijkstra(adj, src, dst, alpha) {
+  const N = nodeXY.length;
+  const dist = new Float64Array(N).fill(Infinity);
+  const prevEdge = new Int32Array(N).fill(-1);
+  const heap = [[0, src]];   // 小さな二分ヒープ
+  const push = (item) => {
+    heap.push(item);
+    let i = heap.length - 1;
+    while (i > 0) { const p = (i - 1) >> 1; if (heap[p][0] <= heap[i][0]) break; [heap[p], heap[i]] = [heap[i], heap[p]]; i = p; }
+  };
+  const pop = () => {
+    const top = heap[0], last = heap.pop();
+    if (heap.length) {
+      heap[0] = last;
+      let i = 0;
+      for (;;) {
+        const l = 2 * i + 1, r = l + 1; let m = i;
+        if (l < heap.length && heap[l][0] < heap[m][0]) m = l;
+        if (r < heap.length && heap[r][0] < heap[m][0]) m = r;
+        if (m === i) break;
+        [heap[m], heap[i]] = [heap[i], heap[m]]; i = m;
+      }
+    }
+    return top;
+  };
+  dist[src] = 0;
+  while (heap.length) {
+    const [d, n] = pop();
+    if (d > dist[n]) continue;
+    if (n === dst) break;
+    for (const ei of adj[n]) {
+      const e = edges[ei];
+      const m = e.u === n ? e.v : e.u;
+      const nd = d + e.len + alpha * e.sunLen;
+      if (nd < dist[m]) { dist[m] = nd; prevEdge[m] = ei; push([nd, m]); }
+    }
+  }
+  if (!isFinite(dist[dst])) return null;
+  const path = [];
+  for (let n = dst; n !== src;) { const ei = prevEdge[n]; path.push(ei); n = edges[ei].u === n ? edges[ei].v : edges[ei].u; }
+  return path.reverse();
+}
+
+/** 連結成分のうち最大のものに属するノードから、最も近いノードを選ぶ（孤立した歩道に吸着しないように） */
+function largestComponent(adj) {
+  const comp = new Int32Array(nodeXY.length).fill(-1);
+  let best = -1, bestSize = 0;
+  for (let s = 0, c = 0; s < nodeXY.length; s++) {
+    if (comp[s] !== -1 || adj[s].length === 0) continue;
+    let size = 0; const stack = [s]; comp[s] = c;
+    while (stack.length) {
+      const n = stack.pop(); size++;
+      for (const ei of adj[n]) { const m = edges[ei].u === n ? edges[ei].v : edges[ei].u; if (comp[m] === -1) { comp[m] = c; stack.push(m); } }
+    }
+    if (size > bestSize) { bestSize = size; best = c; }
+    c++;
+  }
+  return (n) => comp[n] === best;
+}
+function nearestNode(x, y, ok) {
+  let best = -1, bd = Infinity;
+  nodeXY.forEach(([nx, ny], i) => { if (!ok(i)) return; const d = (nx - x) ** 2 + (ny - y) ** 2; if (d < bd) { bd = d; best = i; } });
+  return best;
+}
+
+function routeStats(path) {
+  let len = 0, sun = 0;
+  for (const ei of path) { len += edges[ei].len; sun += edges[ei].sunLen; }
+  return { len, sun };
+}
+
+// ======================================================================
+// mapray
+// ======================================================================
+// 地形は標高 0 の平面（FlatDemProvider）。Mapray Cloud の地形を使わないので API キーは不要
+const uiviewer = new maprayui.StandardUIViewer("mapray-container", undefined, {
+  dem_provider: new mapray.FlatDemProvider(),
+  atmosphere: new mapray.Atmosphere(),
+});
+const viewer = uiviewer.viewer;
+viewer.setImageProvider(new mapray.StandardImageProvider({
+  url: "https://cyberjapandata.gsi.go.jp/xyz/pale/", format: ".png", min_level: 2, max_level: 18,
+}));
+uiviewer.setCameraPosition({ longitude: 139.7700, latitude: 35.6660, height: 1400 });
+uiviewer.setLookAtPosition({ longitude: 139.7620, latitude: 35.6775, height: 0 });
+
+/** 太陽の向きを mapray の光源にも反映（地心直交座標系に変換） */
+function applySunLight(altitude, azimuth) {
+  const bearing = azimuth + Math.PI;   // 太陽の方位（北から時計回り）
+  const e = Math.sin(bearing) * Math.cos(altitude), n = Math.cos(bearing) * Math.cos(altitude), u = Math.sin(Math.max(altitude, 0.05));
+  const phi = origin.lat * Math.PI / 180, lam = origin.lon * Math.PI / 180;
+  const E = [-Math.sin(lam), Math.cos(lam), 0];
+  const N = [-Math.sin(phi) * Math.cos(lam), -Math.sin(phi) * Math.sin(lam), Math.cos(phi)];
+  const U = [Math.cos(phi) * Math.cos(lam), Math.cos(phi) * Math.sin(lam), Math.sin(phi)];
+  viewer.sun.setSunDirection([0, 1, 2].map(k => e * E[k] + n * N[k] + u * U[k]));
+}
+
+// --- 建物 -------------------------------------------------------------
+let buildingEntities = [];
+function drawBuildings() {
+  for (const e of buildingEntities) viewer.scene.removeEntity(e);
+  buildingEntities = [];
+  const groups = new Map();
+  for (const b of buildings) {
+    const h = Math.max(2, Math.round(b.h / 2) * 2);
+    const [lon, lat] = b.ll[0];
+    const key = `${Math.floor(lon / 0.002)}:${Math.floor(lat / 0.002)}:${h}`;
+    let g = groups.get(key);
+    if (!g) groups.set(key, g = { h, rings: [] });
+    const pts = [];
+    for (let i = 0; i < b.ll.length - 1; i++) pts.push(b.ll[i][0], b.ll[i][1], 0);
+    g.rings.push(pts);
+  }
+  for (const { h, rings } of groups.values()) {
+    const ent = new mapray.PolygonEntity(viewer.scene);
+    ent.altitude_mode = mapray.AltitudeMode.RELATIVE;
+    for (const pts of rings) ent.addOuterBoundary(pts);
+    ent.extruded_height = h;
+    const t = Math.min(h / 150, 1);
+    ent.setColor([0.93 - 0.25 * t, 0.92 - 0.22 * t, 0.90 - 0.15 * t]);
+    viewer.scene.addEntity(ent);
+    buildingEntities.push(ent);
+  }
+}
+
+// --- 影（自前のタイル画像レイヤーとして地面に描く） ---------------------
+function lonLatToPixel(lon, lat, z) {
+  const n = 256 * 2 ** z;
+  const x = (lon + 180) / 360 * n;
+  const s = Math.sin(lat * Math.PI / 180);
+  const y = (0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * n;
+  return [x, y];
+}
+function tileBoundsXY(z, x, y) {
+  const n = 2 ** z;
+  const lon0 = x / n * 360 - 180, lon1 = (x + 1) / n * 360 - 180;
+  const lat0 = Math.atan(Math.sinh(Math.PI * (1 - 2 * (y + 1) / n))) * 180 / Math.PI;
+  const lat1 = Math.atan(Math.sinh(Math.PI * (1 - 2 * y / n))) * 180 / Math.PI;
+  const [x0, y0] = toXY(lon0, lat0), [x1, y1] = toXY(lon1, lat1);
+  return [x0, y0, x1, y1];
+}
+const shadowHook = {
+  async init() {
+    // 最小レベルを 0 にしないと mapray が親タイルをたどれず、何も描かれない
+    return { image_size: 256, zoom_level_range: new mapray.ImageProvider.Range(0, 18), pixel_format: { type: "color" } };
+  },
+  async requestTile(z, tx, ty) {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 256;
+    const ctx = canvas.getContext("2d");
+    if (!buildings.length || z < 13) return canvas;   // 広域では影は見えないので描かない
+    const [bx0, by0, bx1, by1] = tileBoundsXY(z, tx, ty);
+    const [ox, oy] = [tx * 256, ty * 256];
+    const px = (x, y) => { const [lon, lat] = toLL(x, y); const [p, q] = lonLatToPixel(lon, lat, z); return [p - ox, q - oy]; };
+    ctx.fillStyle = "rgb(10, 20, 60)";
+    for (const b of buildings) {
+      if (!b.bbox || b.bbox[2] < bx0 || b.bbox[0] > bx1 || b.bbox[3] < by0 || b.bbox[1] > by1) continue;
+      const r = b.ring, [dx, dy] = b.d;
+      // 影 = 足元 ∪ ずらした足元 ∪ 各辺が掃く四角形
+      ctx.beginPath();
+      r.forEach(([x, y], i) => { const [p, q] = px(x + dx, y + dy); i ? ctx.lineTo(p, q) : ctx.moveTo(p, q); });
+      ctx.closePath(); ctx.fill();
+      for (let k = 0, m = r.length - 1; k < r.length; m = k++) {
+        const a = px(r[m][0], r[m][1]), c = px(r[k][0], r[k][1]);
+        const a2 = px(r[m][0] + dx, r[m][1] + dy), c2 = px(r[k][0] + dx, r[k][1] + dy);
+        ctx.beginPath(); ctx.moveTo(...a); ctx.lineTo(...c); ctx.lineTo(...c2); ctx.lineTo(...a2); ctx.closePath(); ctx.fill();
+      }
+    }
+    return canvas;
+  },
+};
+let shadowLayerIndex = -1;
+function refreshShadowLayer() {
+  if (shadowLayerIndex >= 0) uiviewer.removeLayer(shadowLayerIndex);
+  shadowLayerIndex = uiviewer.getLayerNum();
+  uiviewer.addLayer({ type: mapray.Layer.Type.IMAGE, image_provider: new mapray.ImageProvider(shadowHook), opacity: sunUp ? 0.55 : 0.0 });
+}
+
+// --- 経路と出発地・目的地 ---------------------------------------------
+let routeEntities = [];
+function clearRoutes() { for (const e of routeEntities) viewer.scene.removeEntity(e); routeEntities = []; }
+function addLine(ptsXY, color, width, lift) {
+  const ent = new mapray.MarkerLineEntity(viewer.scene);
+  ent.altitude_mode = mapray.AltitudeMode.RELATIVE;
+  const flat = [];
+  for (const [x, y] of ptsXY) { const [lon, lat] = toLL(x, y); flat.push(lon, lat, lift); }
+  ent.addPoints(flat);
+  ent.setLineWidth(width);
+  ent.setColor(color);
+  viewer.scene.addEntity(ent);
+  routeEntities.push(ent);
+}
+/** エッジ列を、向きをそろえた連続した区間（日陰/日なたごと）に変換 */
+function pathRuns(path, src) {
+  const out = [];
+  let n = src;
+  for (const ei of path) {
+    const e = edges[ei];
+    const forward = e.u === n;
+    const runs = forward ? e.runs : e.runs.slice().reverse().map(r => ({ shaded: r.shaded, pts: r.pts.slice().reverse() }));
+    for (const r of runs) {
+      const last = out[out.length - 1];
+      if (last && last.shaded === r.shaded) last.pts.push(...r.pts.slice(1));
+      else out.push({ shaded: r.shaded, pts: r.pts.slice() });
+    }
+    n = forward ? e.v : e.u;
+  }
+  return out;
+}
+
+let start = null, goal = null;      // {lon, lat}
+let adj = null, inMain = null;
+
+function computeRoutes() {
+  clearRoutes();
+  const res = $("result");
+  if (!edges.length) return;
+  const pins = new mapray.PinEntity(viewer.scene);
+  pins.altitude_mode = mapray.AltitudeMode.CLAMP;
+  if (start) pins.addTextPin("S", new mapray.GeoPoint(start.lon, start.lat, 0), { size: 26, bg_color: [0.1, 0.55, 0.25] });
+  if (goal) pins.addTextPin("G", new mapray.GeoPoint(goal.lon, goal.lat, 0), { size: 26, bg_color: [0.8, 0.15, 0.15] });
+  viewer.scene.addEntity(pins); routeEntities.push(pins);
+  if (!start || !goal) { res.innerHTML = ""; return; }
+
+  const s = nearestNode(...toXY(start.lon, start.lat), inMain);
+  const g = nearestNode(...toXY(goal.lon, goal.lat), inMain);
+  const alpha = Number($("alpha").value);
+  const shortest = dijkstra(adj, s, g, 0);
+  const shady = dijkstra(adj, s, g, alpha);
+  if (!shortest || !shady) { res.innerHTML = "<tr><td>経路が見つかりませんでした</td></tr>"; return; }
+
+  // 最短経路：細い赤紫の線（日陰優先経路より少し上に描いて、重なっても見えるようにする）
+  for (const r of pathRuns(shortest, s)) addLine(r.pts, [0.85, 0.1, 0.55], 5, 6);
+  // 日陰優先経路：日陰の区間は青、日なたの区間は橙
+  for (const r of pathRuns(shady, s)) addLine(r.pts, r.shaded ? [0.1, 0.45, 0.95] : [1.0, 0.55, 0.0], 8, 3);
+
+  const a = routeStats(shortest), b = routeStats(shady);
+  const row = (label, sw, st) => `<tr><td><span class="sw" style="background:${sw}"></span>${label}</td>
+    <td>${Math.round(st.len)} m</td><td>${(st.len / WALK_SPEED).toFixed(1)} 分</td>
+    <td>${Math.round(st.sun)} m（${Math.round(st.sun / st.len * 100)}%）</td></tr>`;
+  const diffLen = (b.len / a.len - 1) * 100, diffSun = a.sun > 0 ? (1 - b.sun / a.sun) * 100 : 0;
+  res.innerHTML = `<tr><th></th><th>距離</th><th>所要</th><th>日なた</th></tr>` +
+    row("最短", "#d91a8c", a) +
+    row("日陰優先", "linear-gradient(to right,#1a73f2 50%,#ff8c00 50%)", b) +
+    `<tr><td colspan="4" style="text-align:left;color:#333">距離 ${diffLen >= 0 ? "+" : ""}${diffLen.toFixed(0)}% で、日なたを ${diffSun.toFixed(0)}% 減らせます</td></tr>`;
+}
+
+// --- 時刻などが変わったときの再計算 -------------------------------------
+function recomputeSun() {
+  if (!buildings.length) return;
+  const t0 = performance.now();
+  const { altitude, azimuth } = updateShadows(currentDate());
+  updateEdgeSun();
+  applySunLight(altitude, azimuth);
+  refreshShadowLayer();
+  computeRoutes();
+  const deg = (r) => (r * 180 / Math.PI).toFixed(0);
+  log((sunUp ? `太陽 高度 ${deg(altitude)}° / 方位 ${deg(((azimuth + Math.PI) % (2 * Math.PI)))}°（北から時計回り）`
+             : "太陽が沈んでいます（すべて日陰扱い）") +
+      `\nOverture ${release} 版 ・ 建物 ${buildings.length.toLocaleString()} 棟 ・ 道路区間 ${edges.length.toLocaleString()} 本` +
+      `\n影と経路の計算 ${((performance.now() - t0) / 1000).toFixed(2)} 秒`);
+}
+function rebuildGraph() {
+  adj = buildAdjacency($("covered").checked);
+  inMain = largestComponent(adj);
+}
+
+// ======================================================================
+// 読み込みとイベント
+// ======================================================================
+function viewCenter() {
+  const c = viewer.canvas_element;
+  const hit = viewer.pick([c.clientWidth / 2, c.clientHeight / 2]);
+  if (hit && hit.position) { const gp = new mapray.GeoPoint(); gp.setFromGocs(hit.position); return { lon: gp.longitude, lat: gp.latitude }; }
+  return null;
+}
+
+async function loadArea(center) {
+  $("load").disabled = true;
+  try {
+    log(`Overture から建物と道路を取得中…（中心 ${center.lon.toFixed(4)}, ${center.lat.toFixed(4)} / ±${RADIUS_M}m）`);
+    const t0 = performance.now();
+    const data = await withReleaseFallback(() => fetchData(center));
+    const t1 = performance.now();
+    setOrigin(center);
+    prepareBuildings(data.buildings);
+    prepareNetwork(data.segments);
+    rebuildGraph();
+    drawBuildings();
+    recomputeSun();
+    $("status").textContent = `データ取得 ${((t1 - t0) / 1000).toFixed(1)} 秒\n` + $("status").textContent;
+  } catch (e) {
+    console.error(e); log("エラー: " + e.message);
+  } finally {
+    $("load").disabled = false;
+  }
+}
+
+// クリック（ドラッグではないもの）で出発地・目的地を設定
+let downAt = null;
+viewer.canvas_element.addEventListener("mousedown", (e) => { downAt = [e.clientX, e.clientY]; });
+viewer.canvas_element.addEventListener("mouseup", (e) => {
+  if (!downAt || Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 4) return;
+  const rect = viewer.canvas_element.getBoundingClientRect();
+  const hit = viewer.pick([e.clientX - rect.left, e.clientY - rect.top]);
+  if (!hit || !hit.position) return;
+  const gp = new mapray.GeoPoint(); gp.setFromGocs(hit.position);
+  const p = { lon: gp.longitude, lat: gp.latitude };
+  if (!start || (start && goal)) { start = p; goal = null; } else { goal = p; }
+  computeRoutes();
+});
+
+let timer = null;
+const debounced = (fn) => () => { clearTimeout(timer); timer = setTimeout(fn, 120); };
+$("time").addEventListener("input", () => { updateLabels(); debounced(recomputeSun)(); });
+$("date").addEventListener("change", recomputeSun);
+$("alpha").addEventListener("input", () => { updateLabels(); debounced(computeRoutes)(); });
+$("covered").addEventListener("change", () => { rebuildGraph(); computeRoutes(); });
+$("load").addEventListener("click", () => { const c = viewCenter(); if (c) loadArea(c); });
+
+// URL で出発地・目的地を指定できる： ?start=経度,緯度&goal=経度,緯度[&time=HH:MM][&date=YYYY-MM-DD]
+const params = new URLSearchParams(location.search);
+const parseLL = (v) => { const [lon, lat] = (v ?? "").split(",").map(Number); return isFinite(lon) && isFinite(lat) && v ? { lon, lat } : null; };
+start = parseLL(params.get("start")) ?? INITIAL.start;
+goal = parseLL(params.get("goal")) ?? INITIAL.goal;
+let center = INITIAL.center;
+if (params.get("start") && params.get("goal")) {
+  center = { lon: (start.lon + goal.lon) / 2, lat: (start.lat + goal.lat) / 2 };
+  uiviewer.setCameraPosition({ longitude: center.lon + 0.004, latitude: center.lat - 0.008, height: 900 });
+  uiviewer.setLookAtPosition({ longitude: center.lon, latitude: center.lat, height: 0 });
+}
+if (params.get("date")) $("date").value = params.get("date");
+if (params.get("time")) { const [h, m] = params.get("time").split(":").map(Number); $("time").value = String(h * 60 + (m || 0)); }
+updateLabels();
+initDuckDB()
+  .then(() => { $("load").textContent = "画面中心の周辺を読み込み直す"; return loadArea(center); })
+  .catch(e => { console.error(e); log("初期化エラー: " + e.message); });
+</script>
+</body>
+</html>

@@ -3,11 +3,12 @@
 <head>
 <meta charset="UTF-8">
 <title>日陰ルート探索（Overture × DuckDB-wasm × mapray）</title>
-<script src="https://resource.mapray.com/mapray-js/v0.9.6/mapray.min.js"></script>
-<script src="https://resource.mapray.com/ui/v0.9.6/maprayui.min.js"></script>
-<link rel="stylesheet" href="https://resource.mapray.com/styles/v1/mapray.css">
+<!-- Mapray JS 1.0（npm で配布されているものを jsDelivr から読み込む） -->
+<script src="https://cdn.jsdelivr.net/npm/@mapray/mapray-js@1.0.0/dist/umd/mapray.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mapray/ui@1.0.0/dist/umd/maprayui.min.js"></script>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@mapray/ui@1.0.0/dist/mapray.css">
 <style>
-  html, body { margin: 0; padding: 0; height: 100%; font-family: system-ui, -apple-system, "Hiragino Sans", sans-serif; }
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; font-family: system-ui, -apple-system, "Hiragino Sans", sans-serif; }
   #mapray-container { position: absolute; inset: 0; }
   #panel {
     position: absolute; top: 12px; left: 12px; width: 340px; max-height: calc(100% - 24px); overflow: auto;
@@ -29,7 +30,8 @@
   .sw { display: inline-block; width: 18px; height: 4px; border-radius: 2px; vertical-align: middle; margin-right: 5px; }
   .note { font-size: 11.5px; color: #666; line-height: 1.5; margin-top: 8px; }
   .hint { font-size: 12px; color: #444; background: #fff8dc; border-radius: 4px; padding: 5px 7px; margin-top: 8px; }
-  #attr { position: absolute; right: 6px; bottom: 4px; font-size: 11px; background: rgba(255,255,255,0.8); padding: 2px 6px; border-radius: 3px; z-index: 10; }
+  #attr { position: absolute; right: 6px; bottom: 26px;   /* 右下の mapray の「Data attributions」と重ならない位置 */
+          font-size: 11px; background: rgba(255,255,255,0.8); padding: 2px 6px; border-radius: 3px; z-index: 10; }
   #attr a { color: #333; }
 </style>
 </head>
@@ -482,7 +484,7 @@ function routeStats(path) {
 // mapray
 // ======================================================================
 // 地形は標高 0 の平面（FlatDemProvider）。Mapray Cloud の地形を使わないので API キーは不要
-const uiviewer = new maprayui.StandardUIViewer("mapray-container", undefined, {
+const uiviewer = new maprayui.StandardUIViewer("mapray-container", {
   dem_provider: new mapray.FlatDemProvider(),
   atmosphere: new mapray.Atmosphere(),
 });
@@ -522,9 +524,9 @@ function drawBuildings() {
   }
   for (const { h, rings } of groups.values()) {
     const ent = new mapray.PolygonEntity(viewer.scene);
-    ent.altitude_mode = mapray.AltitudeMode.RELATIVE;
+    ent.setAltitudeMode(mapray.AltitudeMode.RELATIVE);
     for (const pts of rings) ent.addOuterBoundary(pts);
-    ent.extruded_height = h;
+    ent.setExtrudedHeight(h);
     const t = Math.min(h / 150, 1);
     ent.setColor([0.93 - 0.25 * t, 0.92 - 0.22 * t, 0.90 - 0.15 * t]);
     viewer.scene.addEntity(ent);
@@ -578,11 +580,11 @@ const shadowHook = {
     return canvas;
   },
 };
-let shadowLayerIndex = -1;
+let shadowLayer = null;   // Mapray JS 1.0 の addLayer は、追加したレイヤーを Promise で返す
 function refreshShadowLayer() {
-  if (shadowLayerIndex >= 0) uiviewer.removeLayer(shadowLayerIndex);
-  shadowLayerIndex = uiviewer.getLayerNum();
-  uiviewer.addLayer({ type: mapray.Layer.Type.IMAGE, image_provider: new mapray.ImageProvider(shadowHook), opacity: sunUp ? 0.55 : 0.0 });
+  const prev = shadowLayer;
+  shadowLayer = uiviewer.addLayer({ type: mapray.Layer.Type.IMAGE, image_provider: new mapray.ImageProvider(shadowHook), opacity: sunUp ? 0.55 : 0.0 });
+  if (prev) prev.then((layer) => uiviewer.removeLayer(layer));
 }
 
 // --- 経路と出発地・目的地 ---------------------------------------------
@@ -590,7 +592,7 @@ let routeEntities = [];
 function clearRoutes() { for (const e of routeEntities) viewer.scene.removeEntity(e); routeEntities = []; }
 function addLine(ptsXY, color, width, lift) {
   const ent = new mapray.MarkerLineEntity(viewer.scene);
-  ent.altitude_mode = mapray.AltitudeMode.RELATIVE;
+  ent.setAltitudeMode(mapray.AltitudeMode.RELATIVE);
   const flat = [];
   for (const [x, y] of ptsXY) { const [lon, lat] = toLL(x, y); flat.push(lon, lat, lift); }
   ent.addPoints(flat);
@@ -624,11 +626,18 @@ function computeRoutes() {
   clearRoutes();
   const res = $("result");
   if (!edges.length) return;
-  const pins = new mapray.PinEntity(viewer.scene);
-  pins.altitude_mode = mapray.AltitudeMode.CLAMP;
-  if (start) pins.addTextPin("S", new mapray.GeoPoint(start.lon, start.lat, 0), { size: 26, bg_color: [0.1, 0.55, 0.25] });
-  if (goal) pins.addTextPin("G", new mapray.GeoPoint(goal.lon, goal.lat, 0), { size: 26, bg_color: [0.8, 0.15, 0.15] });
-  viewer.scene.addEntity(pins); routeEntities.push(pins);
+  // Mapray JS 1.0 では、文字のピンは 1 つずつ TextPinEntity で作る
+  const addPin = (text, p, color) => {
+    const pin = new mapray.TextPinEntity(viewer.scene);
+    pin.setAltitudeMode(mapray.AltitudeMode.CLAMP);
+    pin.setText(text);
+    pin.setSize([26, 26]);
+    pin.setBGColor(color);
+    pin.setPosition(new mapray.GeoPoint(p.lon, p.lat, 0));
+    viewer.scene.addEntity(pin); routeEntities.push(pin);
+  };
+  if (start) addPin("S", start, [0.1, 0.55, 0.25]);
+  if (goal) addPin("G", goal, [0.8, 0.15, 0.15]);
   if (!start || !goal) { res.innerHTML = ""; return; }
 
   const s = nearestNode(...toXY(start.lon, start.lat), inMain);
